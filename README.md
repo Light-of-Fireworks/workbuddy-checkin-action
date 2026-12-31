@@ -157,7 +157,9 @@ python scripts/sync_token_to_github.py --dry-run
 > 解密模块说明：它通过 WorkBuddy 自带 Electron 运行时的原生绑定取回构建期密钥（仅存于内存、
 > 不落盘），再按客户端自身的 AES-256-GCM + 固定 AAD 规则解密。若客户端安装在非默认目录，
 > 可设置环境变量 `WORKBUDDY_EXE` 指向 WorkBuddy 可执行文件（Windows 为 `WorkBuddy.exe`，
-> macOS 为 `WorkBuddy.app/Contents/MacOS/Electron`）后重试。
+> macOS 为 `WorkBuddy.app/Contents/MacOS/Electron`）后重试。Windows 客户端 5.14+ 采用
+> 「启动器 stub + 版本化运行时」布局，脚本会自动把 `WorkBuddy.exe` 解析为
+> `versions/<版本>/WorkBuddy-app.exe`，无需手动修改。
 
 > 注意：令牌很长，**不要手动框选复制**（极易漏字符导致 401）。脚本通过 `gh secret set` 的 stdin 写入，不会出现在命令行历史里。
 >
@@ -329,6 +331,8 @@ A：不需要。项目内置 `scripts/workbuddy_atrest.py`：以 `ELECTRON_RUN_A
 WorkBuddy 自带 Electron 运行时的原生绑定 `electron_browser_workbuddy_storage.loggerGet()`
 取回构建期密钥，SHA-256 派生后按客户端的 AES-256-GCM + 固定 AAD 规则解密。
 前提是本机已安装并登录 WorkBuddy 客户端；客户端不在默认目录时用 `WORKBUDDY_EXE` 指定路径。
+Windows 5.14+ 的 `WorkBuddy.exe` 只是启动器 stub，脚本会自动定位到同目录
+`versions/<版本>/WorkBuddy-app.exe` 这个真正的 Electron 运行时。
 
 **Q：凭据从哪来？**
 A：来自你本机 WorkBuddy 桌面客户端的登录态。`sync_token_to_github.py` 会自动读取、在需要时

@@ -38,12 +38,18 @@ WorkBuddy 5.6.2+ 登录态（AtRestEncryption 字段信封）内置解密模块�
 仅使用 Python 标准库 + 本机已安装的 WorkBuddy 客户端（Windows / macOS / Linux）。
 """
 
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+# 子进程与父进程之间的结果标记：Electron 运行时可能往 stdout 打其他日志，
+# 只认带该标记的那一行，避免把启动日志误当成令牌。
+_TOKEN_MARKER = "@@WB_ATREST_TOKEN@@"
 
 # 在 WorkBuddy 自带 Electron 运行时中执行的解密脚本（仅使用 Node 内置模块）。
 _NODE_SCRIPT = r"""
@@ -98,7 +104,7 @@ process.stdin.on('end', () => {
       decipher.update(Buffer.from(env.ciphertext, 'base64')),
       decipher.final()
     ]).toString('utf8');
-    process.stdout.write(plain);
+    process.stdout.write('\n@@WB_ATREST_TOKEN@@' + Buffer.from(plain, 'utf8').toString('base64') + '\n');
   } catch (e) {
     process.stderr.write(String((e && e.message) || e));
     process.exit(1);
@@ -162,10 +168,48 @@ def _windows_install_candidates():
     return found
 
 
+def _latest_versioned_electron(install_dir):
+    """返回 Windows 版本化安装目录里的真实 Electron 运行时，找不到则返回 None。
+
+    WorkBuddy 5.14+ 在 Windows 上把安装目录下的 WorkBuddy.exe 换成了启动器
+    stub（约 0.7MB，负责验签/激活并拉起 UI），真正的 Electron 运行时位于
+    versions/<版本>/WorkBuddy-app.exe。stub 不会进入 ELECTRON_RUN_AS_NODE
+    的 Node 模式，只会把 activation-log 打到 stdout 并启动客户端界面。
+    """
+    versions_dir = os.path.join(install_dir, "versions")
+    try:
+        names = os.listdir(versions_dir)
+    except OSError:
+        return None
+    best_path, best_key = None, None
+    for name in names:
+        if name.startswith("."):
+            continue
+        exe = os.path.join(versions_dir, name, "WorkBuddy-app.exe")
+        if not os.path.isfile(exe):
+            continue
+        key = (tuple(int(x) for x in re.findall(r"\d+", name)), name)
+        if best_key is None or key > best_key:
+            best_path, best_key = exe, key
+    return best_path
+
+
+def _resolve_electron_candidate(path):
+    """候选为 WorkBuddy.exe 启动器 stub 时，自动换成同目录的版本化运行时。"""
+    if not path:
+        return path
+    if os.path.basename(path).lower() == "workbuddy.exe":
+        real = _latest_versioned_electron(os.path.dirname(os.path.abspath(path)))
+        if real:
+            return real
+    return path
+
+
 def _electron_binary():
     """定位 WorkBuddy 自带的 Electron 可执行文件（含 workbuddy_storage 原生绑定）。
 
-    可用环境变量 WORKBUDDY_EXE 手动指定完整路径（优先级最高）。
+    可用环境变量 WORKBUDDY_EXE 手动指定完整路径（优先级最高）；Windows 上即使
+    指向 WorkBuddy.exe 启动器，也会自动解析到 versions/<版本>/WorkBuddy-app.exe。
     """
     candidates = [os.environ.get("WORKBUDDY_EXE", "").strip('"')]
     if sys.platform == "darwin":
@@ -194,11 +238,13 @@ def _electron_binary():
             if p:
                 candidates.append(p)
     for c in candidates:
+        c = _resolve_electron_candidate(c)
         if c and os.path.isfile(c):
             return c
     raise RuntimeError(
         "未找到 WorkBuddy 客户端可执行文件（需已安装并登录 WorkBuddy 才能本机解密）；"
-        "如安装在非默认目录，可设置环境变量 WORKBUDDY_EXE 指向 WorkBuddy 可执行文件")
+        "如安装在非默认目录，可设置环境变量 WORKBUDDY_EXE 指向客户端可执行文件"
+        "（Windows 5.14+ 为 versions/<版本>/WorkBuddy-app.exe）")
 
 
 def _decrypt_with_native(envelope_b64):
@@ -220,10 +266,22 @@ def _decrypt_with_native(envelope_b64):
         if r.returncode != 0:
             err = r.stderr.decode("utf-8", "replace").strip()
             raise RuntimeError("原生解密失败：%s" % (err[:200] or "未知错误"))
-        plain = r.stdout.decode("utf-8")
-        if not plain:
-            raise RuntimeError("原生解密返回空结果")
-        return plain
+        out = r.stdout.decode("utf-8", "replace")
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith(_TOKEN_MARKER):
+                continue
+            try:
+                plain = base64.b64decode(line[len(_TOKEN_MARKER):].strip()).decode("utf-8")
+            except Exception:
+                raise RuntimeError("原生解密返回了无法解析的结果")
+            if plain:
+                return plain
+        snippet = " | ".join(x.strip() for x in out.strip().splitlines()[:2])[:200]
+        raise RuntimeError(
+            "原生解密未返回令牌：所用可执行文件可能只是 WorkBuddy 启动器而非真正的 "
+            "Electron 运行时（Windows 5.14+ 请使用 versions/<版本>/WorkBuddy-app.exe）"
+            + ("；stdout 片段：%s" % snippet if snippet else ""))
     finally:
         try:
             os.unlink(script_path)
