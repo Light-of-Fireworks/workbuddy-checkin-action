@@ -21,8 +21,8 @@
   3) 遇到加密信封且本机无法解密时，明确给出可执行路径，
      **绝不把信封 JSON 写进 Secret**（旧版最大的坑）。
 
-  解密能力复用本机已安装的 WorkBuddy签到助手 skill（若存在）；未安装时会直接
-  告诉你该装什么、该跑哪条命令。
+  解密能力由项目内置模块 scripts/workbuddy_atrest.py 提供：调用本机 WorkBuddy
+  客户端自带的 Electron 原生绑定取回构建期密钥并在内存中解密，无需安装外部 skill。
 
 依赖：
   - 本机已安装并登录 WorkBuddy 客户端（提供登录态文件）
@@ -42,7 +42,7 @@
   python scripts/sync_token_to_github.py --success-notify
 
 安全说明：
-  - 只读取本机登录态文件，不修改、不上传到除 GitHub Secrets 之外的任何地方
+  - 只读取本机登录态文件并调用本机 WorkBuddy 客户端自带的原生绑定解密，不修改文件、不上传到除 GitHub Secrets 之外的任何地方
   - 全程不打印真实 token，也不打印 token 长度 / 片段
   - 通过 stdin 传值给 gh，避免密钥出现在进程命令行参数中
   - 未安装 gh 时自动降级为「手动配置指引」，不会卡住，也不会泄露凭据
@@ -50,34 +50,29 @@
 
 import argparse
 import glob
-import importlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import workbuddy_atrest  # noqa: E402
+
 AUTH_CANDIDATES_WIN = [
     os.path.join(os.environ.get("LOCALAPPDATA", ""), "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
     os.path.join(os.environ.get("APPDATA", ""), "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
 ]
 
-# 本机可能提供 5.6.2+ 信封解密能力的模块所在目录（按优先级）
-SKILL_DIRS = [
-    os.path.join(os.path.expanduser("~"), ".workbuddy", "skills",
-                 "totorosir-workbuddy-checkin", "scripts"),
-    os.path.join(os.path.expanduser("~"), ".workbuddy", "scripts"),
-]
-
 EKEY_HINT = (
-    "本机登录态是 5.6.2+ 的加密形态（AES-256-GCM 信封），密钥不在文件里、\n"
-    "  只由运行中的客户端在内存中提供。请三选一取得**明文**长效令牌：\n"
-    "    ① 已安装「WorkBuddy签到助手」skill 时（推荐，最省事）：\n"
-    "         python \"%s/rt_auth.py\" --export-rt\n"
-    "       把输出的整段字符串填进 Secret WB_REFRESH_TOKEN。\n"
-    "    ② 设好环境变量 WORKBUDDY_ATREST_KEY（44 字符密钥）后重跑本脚本，自动解密。\n"
-    "    ③ 用「WorkBuddy自动签到分享包」在本机导出令牌后手动填入。\n"
-    "  提示：客户端需处于已登录状态；解密时脚本与客户端要在同一个 Windows 用户下运行。"
+    "本机登录态是 5.6.2+ 的加密形态（AES-256-GCM 信封），内置解密模块未能解开。\n"
+    "  请检查：\n"
+    "    1) 本机已安装并登录 WorkBuddy 客户端（解密需调用客户端自带的原生绑定取密钥）；\n"
+    "    2) 客户端版本仍提供 electron_browser_workbuddy_storage.loggerGet 绑定；\n"
+    "    3) 若客户端不在默认安装目录，可设置环境变量 WORKBUDDY_EXE 指向其可执行文件\n"
+    "       （Windows 为 WorkBuddy.exe，macOS 为 WorkBuddy.app/Contents/MacOS/Electron）。\n"
+    "  也可改用旧版明文通道：在 5.5.x 及更早客户端上读取 auth.accessToken 填入\n"
+    "  Secret WB_ACCESS_TOKEN。"
 )
 
 
@@ -95,28 +90,7 @@ def find_auth_file():
     return None
 
 
-def _decryptor():
-    """尝试加载提供 decrypt_access_token_field 的模块（本机签到 skill）。
-
-    返回 (module, 目录)；找不到返回 (None, None)。
-    本仓库**不自带**解密实现 —— 该能力需要读取客户端进程内存中的密钥，
-    不适合随公开仓库分发；因此这里只做「本机已有则复用」的软依赖。
-    """
-    for d in SKILL_DIRS:
-        if not os.path.isfile(os.path.join(d, "workbuddy_checkin.py")):
-            continue
-        if d not in sys.path:
-            sys.path.insert(0, d)
-        try:
-            m = importlib.import_module("workbuddy_checkin")
-            if hasattr(m, "decrypt_access_token_field"):
-                return m, d
-        except Exception:
-            continue
-    return None, None
-
-
-def _resolve_field(raw, mod, label):
+def _resolve_field(raw, label):
     """把登录态里的原始字段解成明文。返回 (明文|None, 说明)。"""
     if raw is None:
         return None, "%s 字段不存在" % label
@@ -124,11 +98,9 @@ def _resolve_field(raw, mod, label):
         if not raw.strip():
             return None, "%s 为空" % label
         return raw.strip(), "%s：明文" % label
-    if isinstance(raw, dict) and raw.get("$wbEncrypted") == 1:
-        if mod is None:
-            return None, "%s：加密信封（本机未找到可用的解密实现）" % label
+    if workbuddy_atrest.is_encrypted_field(raw):
         try:
-            return mod.decrypt_access_token_field(raw), "%s：加密信封（已解密）" % label
+            return workbuddy_atrest.decrypt_access_token_field(raw), "%s：加密信封（已解密）" % label
         except Exception as e:
             return None, "%s：加密信封（解密失败：%s）" % (label, str(e)[:160])
     return None, "%s：形态无法识别" % label
@@ -141,11 +113,10 @@ def load_credential(path):
     """
     with open(path, "r", encoding="utf-8") as f:
         auth = json.load(f).get("auth", {})
-    mod, mod_dir = _decryptor()
-    rt, rt_note = _resolve_field(auth.get("refreshToken"), mod, "refreshToken")
-    at, at_note = _resolve_field(auth.get("accessToken"), mod, "accessToken")
+    rt, rt_note = _resolve_field(auth.get("refreshToken"), "refreshToken")
+    at, at_note = _resolve_field(auth.get("accessToken"), "accessToken")
     domain = auth.get("domain") or "www.codebuddy.cn"
-    notes = {"refreshToken": rt_note, "accessToken": at_note, "decryptor": mod_dir}
+    notes = {"refreshToken": rt_note, "accessToken": at_note}
     return rt, at, domain, notes
 
 
@@ -315,10 +286,7 @@ def main():
     print("字段状态：")
     print("  refreshToken（长效令牌）：%s" % notes["refreshToken"])
     print("  accessToken （短效令牌）：%s" % notes["accessToken"])
-    if notes["decryptor"]:
-        print("  解密能力：已复用本机模块（%s）" % notes["decryptor"])
-    else:
-        print("  解密能力：未找到（加密登录态无法在本脚本内解密）")
+    print("  解密能力：项目内置（scripts/workbuddy_atrest.py）")
     print("接口域名：%s" % domain)
     print("-" * 60)
 
@@ -328,11 +296,9 @@ def main():
     elif at:
         secret_name, secret_value, use_rt = "WB_ACCESS_TOKEN", at, False
     else:
-        print("✗ 无法取得任何明文凭据（登录态可能是 5.6.2+ 加密形态且本机无法解密）。")
+        print("✗ 无法取得任何明文凭据（登录态可能是 5.6.2+ 加密形态且本机解密失败）。")
         print()
-        skill_dir = os.path.join(os.path.expanduser("~"), ".workbuddy", "skills",
-                                 "totorosir-workbuddy-checkin", "scripts")
-        print(EKEY_HINT % skill_dir)
+        print(EKEY_HINT)
         if not has_gh:
             print()
             print_manual_guide("WB_REFRESH_TOKEN", domain, repo, [], True)

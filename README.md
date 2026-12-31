@@ -14,15 +14,16 @@ WorkBuddy 客户端从 **5.6.2** 起对登录态做了静态加密（AtRestEncry
 | 项目 | 客户端 **5.5.x 及更早**（未加密） | 客户端 **5.6.2+**（登录态加密） |
 |---|---|---|
 | 登录态里 `auth.accessToken` 的形态 | 明文（JWT 字符串） | **AES-256-GCM 信封**：`{"$wbEncrypted":1,"envelope":"<base64>"}` |
-| 本机能否直接读到明文 | ✅ 能 | ❌ **不能** —— 解密密钥不落盘，只在客户端进程内存里 |
+| 本机能否直接读到明文 | ✅ 能 | ✅ **能** —— 项目内置 `scripts/workbuddy_atrest.py`，调用本机 WorkBuddy 客户端原生绑定取密钥解密（云端 runner 无客户端，不能解密） |
 | **该配哪个 Secret** | `WB_ACCESS_TOKEN`（短效令牌直通） | **`WB_REFRESH_TOKEN`（长效令牌，强烈推荐）** |
 | 凭据有效期 | 约 2 个月 | 长效令牌约 **60 天**；轮换后旧值不会立即失效 |
-| 配置命令 | `python scripts/sync_token_to_github.py` | 同上（脚本会自动导出**长效令牌**） |
+| 配置命令 | `python scripts/sync_token_to_github.py` | 同上（脚本会自动解密并导出**长效令牌**） |
 | 旧版做法是否还能用 | ✅ | ❌ **把 accessToken 原样塞进 Secret 必然鉴权失败** |
 
 > ⚠️ **最容易踩的坑**：在 5.6.2+ 上直接把登录态文件里的 `auth.accessToken` 复制出来填进 Secret。
 > 你复制到的其实是一坨 JSON 信封，云端 runner **拿不到解密密钥**，只会一路鉴权失败。
-> 本项目的脚本已能自动识别这种情形并**明确报错**，而不是静默失败。
+> 本项目的脚本已能自动识别并**在本机直接解密**（调用 WorkBuddy 客户端原生绑定），
+> 然后把解出的明文长效令牌写入 Secret；若解密失败也会给出明确排查指引。
 
 **不知道自己属于哪一档？** 跑一次自检即可，它会直接告诉你要配哪个 Secret：
 
@@ -34,7 +35,7 @@ python scripts/workbuddy_checkin.py --diagnose
 
 ---
 
-## 签到链路（v2.1.0-ci）
+## 签到链路（v2.3.0-ci）
 
 ```
                         ┌─────────────────────────────────────────────┐
@@ -45,7 +46,7 @@ python scripts/workbuddy_checkin.py --diagnose
                                            ▼
                                      accessToken（短效接口令牌）
                                            │
-   本机登录态文件（仅明文时）───────────────┤
+   本机登录态文件（明文 / 5.6.2+ 加密信封，本机自动解密）───┤
    ② WB_ACCESS_TOKEN（兼容 5.5.x）─────────┤
                                            ▼
                 ┌──────────────────────────────────────────────────┐
@@ -60,6 +61,9 @@ python scripts/workbuddy_checkin.py --diagnose
 - 长效令牌**随用随换**：每次运行换取一个新的接口令牌。轮换出的新高令牌不会立即让旧值失效，
   因此 Actions 里存一份即可长期复用，**不需要回写 Secret**。
 - 签到接口本身**幂等**：当日已签到返回 `code=10001`，脚本自动跳过，不会重复领取。
+- **AtRest 解密只在本机进行**：`scripts/workbuddy_atrest.py` 通过 WorkBuddy 自带 Electron 运行时
+  的原生绑定 `electron_browser_workbuddy_storage.loggerGet()` 取回构建期密钥，再按客户端的
+  AES-256-GCM + 固定 AAD 规则解开登录态信封。**云端 runner 无客户端，不参与解密**。
 
 ---
 
@@ -67,7 +71,8 @@ python scripts/workbuddy_checkin.py --diagnose
 
 - **云端定时签到**：每天北京时间 09:00 自动签到，领 100 积分；当日已签到则幂等跳过，不重复领取。
 - **零硬编码凭据**：凭据全部走 GitHub Secrets / 环境变量，代码仓库里找不到任何密钥。
-- **适配 5.6.2+ 加密登录态**：走长效令牌通道，不依赖客户端常驻、也不需要本机解密能力。
+- **适配 5.6.2+ 加密登录态**：项目内置 `scripts/workbuddy_atrest.py`，直接解开本机登录态里的
+  AES-256-GCM 信封（无需安装任何外部 skill）；云端仍只保存本机导出的明文长效令牌。
 - **多渠道推送**：支持企业微信、PushPlus、Server酱（方糖）、Bark，成功 / 失败均可播报。
 - **日志脱敏**：**输出层 + 摘要层双重白名单过滤** —— 接口响应在写进结果前即被压缩为结论字段，
   **完整响应永不进入 stdout / `result.json` / Actions 运行日志**；凭据**只报长度、连字符片段都不输出**。
@@ -78,7 +83,8 @@ python scripts/workbuddy_checkin.py --diagnose
 
 ## 前置条件
 
-1. 已在本地**安装并登录 WorkBuddy 桌面客户端**（脚本需要读取本机登录态来取得凭据）。
+1. 已在本地**安装并登录 WorkBuddy 桌面客户端**（脚本需要读取本机登录态；5.6.2+ 的加密信封
+   还需调用客户端自带的 Electron 原生绑定取密钥，因此本机必须装有 WorkBuddy）。
 2. 拥有一个 **GitHub 账号**。
 3. （推荐）安装 [GitHub CLI](https://cli.github.com/) 并 `gh auth login`，用于一键把凭据写入 Secrets。未安装也可手动配置。
 
@@ -90,7 +96,8 @@ python scripts/workbuddy_checkin.py --diagnose
 .
 ├── .github/workflows/checkin.yml      # 工作流：定时 + 手动触发，结果写 Action 摘要
 ├── scripts/
-│   ├── workbuddy_checkin.py           # 签到主脚本（长效令牌 / 短效令牌 / 文件，三通道）
+│   ├── workbuddy_checkin.py           # 签到主脚本（长效令牌 / 短效令牌 / 本机登录态，三通道）
+│   ├── workbuddy_atrest.py            # 内置 5.6.2+ 登录态 AES-256-GCM 信封解密模块
 │   ├── gen_notify_config.py           # CI 环境从环境变量生成推送配置
 │   ├── sync_token_to_github.py        # 本机一键把凭据同步到 GitHub Secrets
 │   ├── copy_token_to_clipboard.py     # 复制凭据到剪贴板（手动配置兜底）
@@ -138,13 +145,19 @@ python scripts/sync_token_to_github.py --repo <用户名>/<仓库名>
 python scripts/sync_token_to_github.py --dry-run
 ```
 
-脚本会自动区分登录态是**明文**还是**加密信封**，并据此选择正确的凭据：
+脚本会自动区分登录态是**明文**还是**加密信封**：遇到 5.6.2+ 的加密信封时，会调用项目内置的
+`scripts/workbuddy_atrest.py` 在本机直接解密（需本机已安装 WorkBuddy 客户端），再选择正确的凭据：
 
 | Secret 名 | 内容 | 适用客户端 | 必填 |
 |---|---|---|---|
 | **`WB_REFRESH_TOKEN`** | **长效令牌（明文）** —— 云端自行换取接口令牌 | **5.6.2+（推荐）** | 二选一 |
 | `WB_ACCESS_TOKEN` | 短效接口令牌直通 | 5.5.x 及更早 | 二选一 |
 | `WB_DOMAIN` | 接口域名，通常为 `www.codebuddy.cn` | 全部 | 可选（有默认值） |
+
+> 解密模块说明：它通过 WorkBuddy 自带 Electron 运行时的原生绑定取回构建期密钥（仅存于内存、
+> 不落盘），再按客户端自身的 AES-256-GCM + 固定 AAD 规则解密。若客户端安装在非默认目录，
+> 可设置环境变量 `WORKBUDDY_EXE` 指向 WorkBuddy 可执行文件（Windows 为 `WorkBuddy.exe`，
+> macOS 为 `WorkBuddy.app/Contents/MacOS/Electron`）后重试。
 
 > 注意：令牌很长，**不要手动框选复制**（极易漏字符导致 401）。脚本通过 `gh secret set` 的 stdin 写入，不会出现在命令行历史里。
 >
@@ -156,8 +169,9 @@ python scripts/sync_token_to_github.py --dry-run
 2. 添加 `WB_REFRESH_TOKEN`：运行 `python scripts/copy_token_to_clipboard.py` 复制到剪贴板后粘贴（不在屏幕打印，避免凭据留存终端历史）
 3. （可选）添加 `WB_DOMAIN`：值填本机登录态里的 `auth.domain`（也可用 `python scripts/copy_token_to_clipboard.py --domain` 复制）
 
-> ⚠️ 若脚本提示「加密信封，无法解密」，说明本机登录态是 5.6.2+ 的加密形态。
-> 此时**不要**把文件里的值直接复制粘贴 —— 请按脚本给出的指引先导出**明文长效令牌**。
+> ⚠️ 若脚本提示「加密信封（解密失败：…）」，请确认本机 WorkBuddy 客户端已安装并登录、
+> 版本仍提供 `electron_browser_workbuddy_storage.loggerGet` 原生绑定；安装在非默认目录时
+> 设置 `WORKBUDDY_EXE` 指向客户端可执行文件。**无论何时都不要把加密信封原样粘贴进 Secret。**
 
 ### 手动验证
 
@@ -206,7 +220,8 @@ python scripts/sync_token_to_github.py \
 | msg 关键词 | 原因 | 解决 |
 |---|---|---|
 | 长效令牌刷新失败 | `WB_REFRESH_TOKEN` 已失效 | 本机重跑 `python scripts/sync_token_to_github.py` |
-| 加密信封 / 云端无法解密 | Secret 里填的是 5.6.2+ 的登录态原始值 | 改用**明文长效令牌**：本机导出后填 `WB_REFRESH_TOKEN` |
+| 加密信封 / 云端无法解密 | Secret 里填的是 5.6.2+ 的登录态原始值 | 改用**明文长效令牌**：本机运行导出脚本解密后再填 `WB_REFRESH_TOKEN` |
+| 本机解密失败 | 未安装/未登录 WorkBuddy，或客户端路径非常规、版本移除了原生绑定 | 确认本机 WorkBuddy 可用，必要时设 `WORKBUDDY_EXE` 指向客户端可执行文件 |
 | 401 / 未授权 / token 失效 | `WB_ACCESS_TOKEN` 已过期 | 重跑 `sync_token_to_github.py`，或改用长效令牌通道 |
 | 404 | 域名错误 | 检查 `WB_DOMAIN` 是否为本机 `auth.domain` 的值 |
 | 网络错误 | runner 网络问题 | 重跑 workflow，或临时改用手动触发 |
@@ -253,6 +268,10 @@ python security_audit.py
   需要肉眼核对片段时，请在本机单独运行导出脚本（输出不落 CI 日志）。
 - 通过 `gh secret set` 的 **stdin** 写入，避免密钥出现在命令行参数（`ps` 可见）中。
 - 复制凭据用剪贴板脚本，避免凭据留存在终端历史中。
+- **内置解密模块（`scripts/workbuddy_atrest.py`）安全边界**：只读取本机登录态文件，并通过
+  WorkBuddy 客户端自带的 Electron 运行时原生绑定在**内存中**取密钥、解密；密钥和明文不落盘、
+  不打印、不联网，临时解密脚本用完即删。解密只在**本机**发生，云端 Actions 只接收你填入
+  Secret 的明文长效令牌，不含任何解密能力。
 
 ### 日志脱敏（多层防护）
 
@@ -301,11 +320,19 @@ Actions 运行日志与摘要会长期留存，因此做了多层防护：
 A：不需要。直接配置自己的 Secrets 即可运行，所有凭据都走 Secrets。
 
 **Q：我的客户端是新版，为什么旧教程说的 accessToken 用不了？**
-A：5.6.2 起登录态已加密，`accessToken` 不再是明文。请改用**长效令牌** `WB_REFRESH_TOKEN`
-（见本文开头「版本对照」表）。脚本会自动识别并提示。
+A：5.6.2 起登录态已加密，`accessToken` 不再是明文。本项目的导出脚本会调用内置解密模块
+`workbuddy_atrest.py` 在本机解开信封，并优先导出**长效令牌** `WB_REFRESH_TOKEN`
+（见本文开头「版本对照」表）。
+
+**Q：新版加密登录态是怎么解密的？需要额外安装 skill 吗？**
+A：不需要。项目内置 `scripts/workbuddy_atrest.py`：以 `ELECTRON_RUN_AS_NODE=1` 方式调用
+WorkBuddy 自带 Electron 运行时的原生绑定 `electron_browser_workbuddy_storage.loggerGet()`
+取回构建期密钥，SHA-256 派生后按客户端的 AES-256-GCM + 固定 AAD 规则解密。
+前提是本机已安装并登录 WorkBuddy 客户端；客户端不在默认目录时用 `WORKBUDDY_EXE` 指定路径。
 
 **Q：凭据从哪来？**
-A：来自你本机 WorkBuddy 桌面客户端的登录态。`sync_token_to_github.py` 会自动读取并选择正确的凭据类型。
+A：来自你本机 WorkBuddy 桌面客户端的登录态。`sync_token_to_github.py` 会自动读取、在需要时
+本机解密，并选择正确的凭据类型。
 
 **Q：公开仓库会不会泄露我的凭据？**
 A：不会。凭据只存在于你自己的 Secrets，不进代码、不进日志（且日志已收紧为只报长度）。
@@ -323,6 +350,7 @@ A：检查是否配置了任一通知通道 Secret；否则失败只体现为 Ac
 
 | 版本 | 变更 |
 |---|---|
+| **`workbuddy_checkin.py` v2.3.0-ci** | **项目内置 5.6.2+ 登录态解密**：新增 `scripts/workbuddy_atrest.py`，调用本机 WorkBuddy 客户端自带的 Electron 原生绑定取密钥并按 AES-256-GCM + 固定 AAD 解密。`sync_token_to_github.py` / `copy_token_to_clipboard.py` 不再查找 `~/.workbuddy/skills` 或 `~/.workbuddy/scripts` 下的外部模块，直接导入项目内置模块；`workbuddy_checkin.py` 本机登录态通道也支持加密信封自动解密。README 同步更新。 |
 | **`workbuddy_checkin.py` v2.2.0-ci** | 修复**输出层脱敏缺口**：接口响应改为**白名单压缩**后才写入 `detail`，避免完整响应经 `tee` 进入公开的 Actions **运行日志**（此前只有摘要层做了过滤）。新增 `WB_DUMP_RESP=1` 本机调试开关；口径与摘要层统一。 |
 | **`workbuddy_checkin.py` v2.1.0-ci** | ① 新增**长效令牌通道**（`WB_REFRESH_TOKEN`）：先向插件网关换取接口令牌再签到，适配套客户端 5.6.2+ 的加密登录态，且不依赖客户端常驻；② 识别登录态**加密信封**并给出明确报错与指引，不再静默鉴权失败；③ 余额字段补齐新版复数 `total_credits`（旧版只认单数，导致余额恒为空）；④ `mask_token()` 收紧为**只报长度**，适配公开仓库的日志可见性；⑤ `--diagnose` 改为报告凭据通道与刷新结果。<br>配套：`sync_token_to_github.py` / `copy_token_to_clipboard.py` 改为优先导出**长效令牌**；`security_audit.py` 新增登录态信封检测；workflow 更新 Secret 注入与 guard 步骤。 |
 | v2.0.0 | 首个 GitHub Actions 版本：接口直签、多渠道推送、日志脱敏、部署前自检。 |

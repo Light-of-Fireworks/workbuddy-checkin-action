@@ -3,12 +3,14 @@
 """
 WorkBuddy签到助手（每日自动签到脚本，接口直签，无需 GUI 点击 / OCR）
 
-v2.1.0-ci 关键变更（适配 WorkBuddy 客户端 5.6.2+）
-==================================================
-客户端 5.6.2 起对登录态做静态加密（AtRestEncryption）：workbuddy-desktop.info 里的
-auth.accessToken / auth.refreshToken 不再是明文 JWT，而是 AES-256-GCM 信封
-    {"$wbEncrypted": 1, "envelope": "<base64>"}
-解密密钥不落盘、只由运行中的客户端在内存中提供 —— 云端 runner 拿不到。
+v2.3.0-ci 关键变更（内置 AtRest 解密）
+======================================
+客户端 5.6.2 起对登录态做静态加密（AtRestEncryption）：auth.accessToken /
+auth.refreshToken 变成 AES-256-GCM 信封（{"$wbEncrypted":1,"envelope":"..."}），
+解密密钥不落盘，只由本机 WorkBuddy 客户端运行时提供 —— 云端 runner 拿不到。
+本版内置 scripts/workbuddy_atrest.py：调用本机 WorkBuddy 自带的 Electron 原生绑定
+取回构建期密钥并解开信封；本机通道与导出脚本均可直接处理加密登录态。
+云端 GitHub Actions runner 没有客户端，仍请使用导出脚本生成的明文长效令牌。
 => 旧做法「把本机 accessToken 原样塞进 Secret」在新版上必然鉴权失败。
 
 本版因此引入**双凭据通道**，并优先走长效令牌：
@@ -24,8 +26,8 @@ auth.accessToken / auth.refreshToken 不再是明文 JWT，而是 AES-256-GCM �
       旧变量名 WORKBUDDY_ACCESS_TOKEN / WORKBUDDY_TOKEN 仍被接受（向后兼容）。
 
   通道 F（本机运行）· 本机登录态文件 workbuddy-desktop.info
-      登录态为明文时直接读取；若已是 5.6.2+ 加密信封，则明确报错并给出取得
-      长效令牌的路径，不再静默鉴权失败。
+      明文直接读取；5.6.2+ 加密信封由内置 workbuddy_atrest 模块调用本机
+      WorkBuddy 客户端原生绑定解密后使用（失败时给出明确排查指引）。
 
 两个 Secret 都填时 **通道 R 优先**。
 
@@ -82,6 +84,9 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import workbuddy_atrest  # noqa: E402
+
 # ---- 配置 ----
 def _auth_candidates():
     """按操作系统返回 WorkBuddy 登录态文件候选路径，依次探测。"""
@@ -112,7 +117,7 @@ STATUS_PATH = "/billing/meter/checkin-activity-status"
 CHECKIN_PATH = "/billing/meter/daily-checkin"
 HTTP_TIMEOUT = 10
 MAX_RETRY = 1
-VERSION = "2.2.0-ci"
+VERSION = "2.3.0-ci"
 
 # 长效令牌刷新端点（插件网关；与桌面客户端刷新所用同一官方接口）
 PLUGIN_API = "https://copilot.tencent.com"
@@ -204,10 +209,10 @@ def _check_env_expiry():
 
 
 def load_token(auth_path):
-    """读取本机登录态文件中的 accessToken（明文登录态专用）。
+    """读取本机登录态文件中的 accessToken。
 
-    5.6.2+ 的加密信封在此**明确报错**，而不是把一坨 JSON 当 token 用 ——
-    后者会一路带到接口才鉴权失败，排查成本极高。
+    5.6.2+ 的加密信封由内置 workbuddy_atrest 模块在本机调用 WorkBuddy 原生绑定解密；
+    解密不可用（如云端 runner 无客户端）时明确报错，而不是把一坨 JSON 当 token 用。
     """
     with open(auth_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -217,11 +222,14 @@ def load_token(auth_path):
     if raw is None:
         raise RuntimeError("登录态文件中未找到 accessToken（可能未登录或登录态已失效）")
     if _looks_like_envelope(raw):
-        raise RuntimeError(
-            "本机登录态是 5.6.2+ 的加密形态（AES-256-GCM 信封），解密密钥不落盘、"
-            "只由运行中的客户端在内存中提供，云端 runner 无法解密。\n"
-            "  请改用长效令牌：在本机运行 `python scripts/sync_token_to_github.py`，"
-            "  由它导出明文长效令牌并写入 Secret WB_REFRESH_TOKEN。")
+        try:
+            raw = workbuddy_atrest.decrypt_access_token_field(raw)
+        except Exception as e:
+            raise RuntimeError(
+                "本机登录态是 5.6.2+ 的加密形态（AES-256-GCM 信封），内置解密失败：%s\n"
+                "  解密需要本机已安装并登录 WorkBuddy 客户端（云端 runner 不可用）。\n"
+                "  也可改用长效令牌：在本机运行 `python scripts/sync_token_to_github.py`，"
+                "  由它导出明文长效令牌并写入 Secret WB_REFRESH_TOKEN。" % str(e)[:160])
     _check_expiry(auth)
     return raw, domain
 
@@ -981,7 +989,7 @@ USAGE = (
     "凭据（三个通道，长效令牌优先）：\n"
     "  WB_REFRESH_TOKEN   长效令牌（推荐；5.6.2+ 客户端必用，云端换取接口令牌）\n"
     "  WB_ACCESS_TOKEN    短效接口令牌直通（兼容 5.5.x 及更早 / 未加密登录态）\n"
-    "  本机登录态文件     workbuddy-desktop.info（仅明文登录态可用）\n"
+    "  本机登录态文件     workbuddy-desktop.info（明文或 5.6.2+ 加密信封，本机自动解密）\n"
     "其他环境变量：WB_DOMAIN / WB_EXPIRES_AT\n"
     "退出码：成功 0 / 失败 1（便于自动化判断是否推送告警）\n"
     "签到成功后会在结果中展示当前积分余额（若接口返回 balance / total_credits 等字段）。\n"
